@@ -10,9 +10,7 @@ individual cleanup and refactoring work by Francesca Corò.
 The assignment asked us to evaluate the iShares MSCI World ETF (URTH) against its
 ACWI benchmark using standard performance and style-analysis tools, extend the same
 methodology to a hedge fund index for contrast, and apply a multifactor model to a
-sample of individual "Big Tech" stocks. The full task description belonged to the
-course instructor and is not reproduced here; the summary above and below reflects
-only what was actually implemented.
+sample of individual "Big Tech" stocks. 
 
 > This repo contains **Part A** (return analysis), **Part B** (performance, market
 > timing, and style analysis for URTH vs. ACWI), **Part C** (the same analysis
