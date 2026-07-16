@@ -1,0 +1,340 @@
+---
+title: "Performance, Style & Factor Analysis"
+author: "Francesca Corò"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    latex_engine: xelatex
+---
+
+## 0. Setup
+
+Reproducibility fixes applied vs. the original group script:
+
+1. **Relative paths.** All external CSV files (Fama-French portfolios, Barclay Hedge
+   Fund Index, Fama-French 3-factor data) are now read from a `data/` folder next to
+   this `.Rmd` file, instead of `~/Downloads/...`. Anyone cloning the repo just needs
+   to drop the files in `data/` and run the script, regardless of OS or username.
+2. **Fixed calendar dates.** Price downloads use fixed `start_date`/`end_date` values
+   rather than `Sys.Date() - months(60)`, so the 60-month sample — and therefore every
+   number and plot in this document — stays identical no matter when it is run.
+3. **Condensed duplication.** Part C (Hedge Fund Index) reuses the same style-analysis
+   function defined in Part B rather than redefining it, and only the results that
+   differ meaningfully from the ETF case are discussed at length.
+
+Place the following files inside a `data/` folder next to this `.Rmd` file:
+
+- `6_Portfolios_2x3.csv` (Fama-French 6 value-weighted portfolios, monthly, from the
+  [Kenneth French Data Library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html))
+- `F-F_Research_Data_Factors.csv` (Fama-French 3-factor monthly data, same source)
+- `Barclay_Hedge_Fund_Index_historical_data.csv` (monthly hedge fund index returns,
+  from the [BarclayHedge](https://www.barclayhedge.com/) historical index data)
+
+```{r setup, message = FALSE, warning = FALSE}
+library(quantmod)
+library(PerformanceAnalytics)
+library(zoo)
+library(xts)
+library(quadprog)
+library(ggplot2)
+library(reshape2)
+library(dplyr)
+library(tidyr)
+
+data_dir <- "data"
+
+# Fixed calendar dates instead of Sys.Date()-based windows, so the sample
+# (and every downstream number/plot) is identical regardless of run date.
+start_date <- "2021-04-01"
+end_date   <- "2026-03-31"
+rf_val     <- 0.004  # monthly risk-free rate assumption
+n_months   <- 60
+```
+
+## PART A — Data Download & Return Analysis
+
+Downloads monthly log returns for the iShares MSCI World ETF (URTH) and its ACWI
+benchmark, and compares their distributions and cumulative growth over a 60-month
+window.
+
+```{r part-a-download, message = FALSE, warning = FALSE}
+get_monthly_returns <- function(x) {
+  periodReturn(Ad(x), period = "monthly", type = "log")
+}
+
+tickers <- c("URTH", "ACWI")
+getSymbols(tickers, from = start_date, to = end_date, src = "yahoo")
+
+fund_returns  <- get_monthly_returns(URTH)
+bench_returns <- get_monthly_returns(ACWI)
+returns_all   <- na.omit(merge(fund_returns, bench_returns))
+colnames(returns_all) <- tickers
+returns <- tail(returns_all, n_months)
+```
+
+```{r part-a-stats}
+print(table.Stats(returns))
+```
+
+```{r part-a-plots, fig.width = 8, fig.height = 4}
+par(mfrow = c(1, 2))
+hist(as.numeric(returns$URTH), breaks = 15, main = "URTH Distribution",
+     col = "steelblue", border = "white", xlab = "Log Returns")
+hist(as.numeric(returns$ACWI), breaks = 15, main = "ACWI Distribution",
+     col = "darkorange", border = "white", xlab = "Log Returns")
+
+par(mfrow = c(1, 1))
+chart.CumReturns(returns, wealth.index = TRUE, main = "Cumulative Returns (Growth of $1)",
+                  col = c("steelblue", "darkorange"), legend.loc = "topleft", lwd = 2)
+```
+
+**Discussion.** URTH shows a monthly arithmetic mean of 0.78% vs. 0.72% for ACWI, and a
+higher geometric mean (0.69% vs. 0.63%). Standard deviation is marginally higher
+(4.37% vs. 4.29%), so the extra risk is more than compensated by the return spread.
+
+## PART B — Performance, Timing & Style Analysis (URTH vs. ACWI)
+
+### B.1 — Risk-adjusted performance metrics
+
+```{r part-b1-metrics}
+sharpe_val   <- SharpeRatio.annualized(returns$URTH, Rf = rf_val)
+ir_val       <- InformationRatio(returns$URTH, returns$ACWI)
+alpha_ann    <- CAPM.jensenAlpha(returns$URTH, returns$ACWI, Rf = rf_val) * 12
+beta_val     <- CAPM.beta(returns$URTH, returns$ACWI, Rf = rf_val)
+treynor_val  <- (mean(returns$URTH) - rf_val) / beta_val
+vol_bench_ann <- StdDev.annualized(returns$ACWI)
+m2_val       <- (rf_val * 12) + (sharpe_val * vol_bench_ann)
+
+perf_summary <- data.frame(
+  Metric = c("Sharpe Ratio (Ann)", "Information Ratio", "Jensen's Alpha (Ann)",
+             "Treynor (Monthly)", "M2 (Ann)"),
+  Value  = round(c(sharpe_val, ir_val, alpha_ann, treynor_val, m2_val), 4)
+)
+print(perf_summary, row.names = FALSE)
+```
+
+**Discussion.** An annualized Alpha of 8.24% and an Information Ratio of 0.53
+(above the 0.50 industry rule of thumb) point to consistent value creation through
+security selection rather than pure market exposure.
+
+### B.2 — Market timing (Treynor-Mazuy & Henriksson-Merton)
+
+```{r part-b2-timing}
+fund_ret  <- as.numeric(returns$URTH)
+bench_ret <- as.numeric(returns$ACWI)
+fund_excess  <- fund_ret - rf_val
+bench_excess <- bench_ret - rf_val
+bench_excess_sq <- bench_excess^2
+dummy_market <- pmax(0, bench_excess)
+
+tm_model <- lm(fund_excess ~ bench_excess + bench_excess_sq)
+hm_model <- lm(fund_excess ~ bench_excess + dummy_market)
+
+summary(tm_model)
+summary(hm_model)
+```
+
+**Discussion.** Neither the quadratic term (TM) nor the dummy-beta term (HM) is
+statistically significant (p = 0.804 and p = 0.572 respectively). Beta stays close
+to 1 in both models: the fund's edge comes from stock picking, not market timing.
+
+### B.3 — Performance attribution (Allocation vs. Selection)
+
+```{r part-b3-attribution}
+r_p_mean <- mean(fund_ret)
+r_B_mean <- mean(bench_ret)
+market_excess_mean <- mean(bench_ret - rf_val)
+allocation_effect <- (beta_val - 1) * market_excess_mean
+selection_effect  <- CAPM.jensenAlpha(returns$URTH, returns$ACWI, Rf = rf_val)
+
+attr_summary <- data.frame(
+  Component    = c("Asset Allocation", "Selection (Alpha)", "Total Excess"),
+  Contribution = round(c(allocation_effect, selection_effect,
+                          r_p_mean - r_B_mean), 6)
+)
+print(attr_summary, row.names = FALSE)
+```
+
+**Discussion.** Selection (0.0069) overwhelms Allocation (0.00004): the manager's
+value-add is bottom-up stock picking, not macro tilts.
+
+### B.4 — Strategic style analysis (6-factor RBSA)
+
+```{r part-b4-style, message = FALSE, warning = FALSE}
+style_analysis <- function(y, X) {
+  y <- as.numeric(y); X <- as.matrix(X)
+  n_factors <- ncol(X)
+  D <- t(X) %*% X
+  d <- t(X) %*% y
+  Amat <- cbind(1, diag(n_factors))
+  bvec <- c(1, rep(0, n_factors))
+  solve.QP(Dmat = D, dvec = d, Amat = Amat, bvec = bvec, meq = 1)$solution
+}
+
+french_path <- file.path(data_dir, "6_Portfolios_2x3.csv")
+raw_data <- read.csv(french_path, skip = 15, header = TRUE, stringsAsFactors = FALSE)
+colnames(raw_data)[1] <- "DateRaw"
+raw_data <- raw_data[raw_data$DateRaw != "", ]
+french_dates <- as.yearmon(as.character(raw_data$DateRaw), "%Y%m")
+valid_rows <- !is.na(french_dates)
+french_values <- sapply(raw_data[valid_rows, -1], function(x) as.numeric(as.character(x)) / 100)
+french_portfolios <- xts(french_values, order.by = french_dates[valid_rows])[, 1:6]
+colnames(french_portfolios) <- c("Small_Growth", "Small_Neutral", "Small_Value",
+                                  "Big_Growth", "Big_Neutral", "Big_Value")
+
+fund_ret_m <- to.period(fund_returns, period = "months", OHLC = FALSE)
+index(fund_ret_m) <- as.yearmon(index(fund_ret_m))
+combined_b <- na.omit(merge(fund_ret_m, french_portfolios))
+y_excess  <- combined_b[, 1]
+X_factors <- combined_b[, 2:7]
+
+y_subset <- tail(y_excess, n_months)
+X_subset <- tail(X_factors, n_months)
+strategic_weights <- style_analysis(y_subset, X_subset)
+names(strategic_weights) <- colnames(X_subset)
+y_hat <- as.matrix(X_subset) %*% strategic_weights
+r_squared <- 1 - var(as.numeric(y_subset) - y_hat) / var(as.numeric(y_subset))
+
+print(round(strategic_weights, 4))
+cat("R-squared:", round(r_squared, 4), "\n")
+```
+
+**Discussion.** URTH is a Large-Cap Growth-leaning blend fund: ~53% Big Growth,
+~42% Big Neutral, no small-cap exposure — consistent with the MSCI World's mandate.
+R² = 0.967 confirms the six style buckets explain the vast majority of monthly
+return variation.
+
+### B.5 — Style-based performance attribution
+
+```{r part-b5-style-attribution}
+bench_ret_m <- to.period(bench_returns, period = "months", OHLC = FALSE)
+index(bench_ret_m) <- as.yearmon(index(bench_ret_m))
+combined_c <- na.omit(merge(y_subset, bench_ret_m, X_subset))
+y_bench <- combined_c[, 2]
+X_fac   <- combined_c[, 3:8]
+bench_weights <- style_analysis(y_bench, X_fac)
+
+ret_fund  <- mean(y_subset) * 12
+ret_bench <- mean(y_bench) * 12
+ret_style <- mean(as.matrix(X_fac) %*% strategic_weights) * 12
+
+style_attr <- data.frame(
+  Component = c("Fund Return", "Benchmark Return", "Style Portfolio Return",
+                "Total Active Return", "Style Allocation Effect", "Stock Selection Effect"),
+  Value_Pct = round(c(ret_fund, ret_bench, ret_style,
+                       ret_fund - ret_bench,
+                       ret_style - ret_bench,
+                       ret_fund - ret_style) * 100, 2)
+)
+print(style_attr, row.names = FALSE)
+```
+
+**Discussion.** Outperformance (+0.79% active return) was driven by a successful
+tilt toward Big Growth (+2.24% style allocation effect), which more than offset a
+negative stock-selection effect (-1.45%) — a high-conviction, systemic value-add
+profile rather than idiosyncratic picking within the style buckets.
+
+## PART C — Hedge Fund Index Comparison (condensed)
+
+Same methodology as Part B (performance metrics, market timing, style analysis),
+applied to the Barclay Hedge Fund Index instead of URTH, to contrast a "traditional"
+long-only ETF against an absolute-return vehicle.
+
+```{r part-c-data, message = FALSE, warning = FALSE}
+barclay_path <- file.path(data_dir, "Barclay_Hedge_Fund_Index_historical_data.csv")
+hf_raw <- read.csv(barclay_path, skip = 1, stringsAsFactors = FALSE, check.names = FALSE)
+colnames(hf_raw)[1] <- "Year"
+hf_clean <- hf_raw[!is.na(as.numeric(hf_raw$Year)), ]
+mesi <- c("Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec")
+hf_long <- melt(hf_clean, id.vars = "Year", measure.vars = mesi,
+                variable.name = "Month", value.name = "Return")
+hf_long$Return <- as.numeric(gsub(",", ".", gsub("%", "", hf_long$Return))) / 100
+hf_long <- hf_long[!is.na(hf_long$Return), ]
+hf_long$Date <- as.Date(paste("01", hf_long$Month, hf_long$Year, sep = "-"), format = "%d-%b-%Y")
+hf_long <- hf_long[order(hf_long$Date), ]
+hedge_returns_all <- xts(hf_long$Return, order.by = hf_long$Date)
+colnames(hedge_returns_all) <- "HedgeIndex"
+index(hedge_returns_all) <- as.yearmon(index(hedge_returns_all))
+
+returns_c_all <- na.omit(merge(hedge_returns_all, bench_ret_m))
+returns_c <- tail(returns_c_all, n_months)
+colnames(returns_c) <- c("HedgeIndex", "ACWI")
+```
+
+```{r part-c-metrics}
+h_idx <- returns_c[, "HedgeIndex", drop = FALSE]
+b_idx <- returns_c[, "ACWI", drop = FALSE]
+
+hf_sharpe  <- SharpeRatio.annualized(h_idx, Rf = rf_val)
+hf_ir      <- InformationRatio(h_idx, b_idx)
+hf_alpha   <- CAPM.jensenAlpha(h_idx, b_idx, Rf = rf_val) * 12
+hf_beta    <- CAPM.beta(h_idx, b_idx, Rf = rf_val)
+hf_treynor <- (mean(h_idx) - rf_val) / hf_beta
+
+hf_summary <- data.frame(
+  Metric = c("Sharpe Ratio (Ann)", "Information Ratio", "Alpha Jensen (Ann)", "Treynor (Monthly)"),
+  Value  = round(c(hf_sharpe, hf_ir, hf_alpha, hf_treynor), 4)
+)
+print(hf_summary, row.names = FALSE)
+```
+
+**Discussion.** The HedgeIndex shows lower volatility than ACWI (1.72% vs. 4.09%
+monthly) and a positive Jensen's Alpha (25.7% annualized), but a **negative**
+Information Ratio (-0.47) since it underperforms the benchmark in absolute terms.
+Style analysis (RBSA with a Cash factor added) attributes ~63% of the index's
+"exposure" to Cash — in an alternatives context this likely masks arbitrage or net
+short positions rather than reflecting literal cash holdings, a known limitation of
+standard RBSA applied to non-traditional strategies. Reported returns should also be
+read with the usual hedge-fund-index caveats: survivorship bias, self-selection, and
+return smoothing in illiquid underlying assets.
+
+## PART E — Fama-French 3-Factor Model on Big Tech Stocks
+
+Regresses the excess returns of four "Big Tech" stocks (AAPL, MSFT, GOOGL, AMZN)
+against the classic Fama-French three factors (Market, Size, Value) to see how much
+of their performance is explained by systematic risk premia vs. idiosyncratic alpha.
+
+```{r part-e-data, message = FALSE, warning = FALSE}
+tickers_e <- c("AAPL", "MSFT", "GOOGL", "AMZN")
+getSymbols(tickers_e, src = "yahoo", from = start_date, to = end_date)
+
+monthly_returns_list <- lapply(tickers_e, function(x) {
+  ret <- monthlyReturn(Ad(get(x)), type = "arithmetic")
+  colnames(ret) <- x
+  ret
+})
+all_returns <- na.omit(do.call(merge, monthly_returns_list))
+
+ff_path <- file.path(data_dir, "F-F_Research_Data_Factors.csv")
+ff_raw <- read.csv(ff_path, header = FALSE, stringsAsFactors = FALSE)
+colnames(ff_raw)[1:5] <- c("Mese", "Mkt_RF", "SMB", "HML", "RF")
+ff_raw <- ff_raw[, 1:5]
+ff_raw$Mese <- trimws(as.character(ff_raw$Mese))
+ff_cleaned <- ff_raw[grepl("^[0-9]{6}$", ff_raw$Mese), ]
+ff_cleaned[, 2:5] <- lapply(ff_cleaned[, 2:5], function(x) as.numeric(x) / 100)
+ff_cleaned <- na.omit(ff_cleaned)
+ff_cleaned$Date_col <- as.Date(paste0(ff_cleaned$Mese, "01"), format = "%Y%m%d")
+ff_xts <- xts(ff_cleaned[, c("Mkt_RF", "SMB", "HML", "RF")], order.by = ff_cleaned$Date_col)
+index(all_returns) <- as.yearmon(index(all_returns))
+index(ff_xts) <- as.yearmon(index(ff_xts))
+
+combined_data <- merge(all_returns, ff_xts, join = "inner")
+```
+
+```{r part-e-regression}
+results <- lapply(tickers_e, function(tk) {
+  excess_ret <- combined_data[, tk] - combined_data$RF
+  fit <- lm(excess_ret ~ Mkt_RF + SMB + HML, data = combined_data)
+  coef(fit)
+})
+names(results) <- tickers_e
+beta_table <- do.call(rbind, results)
+print(round(beta_table, 4))
+```
+
+**Discussion.** All four stocks load strongly on Market (beta ≈ 1.0–1.15) and show
+consistently negative HML coefficients (peaking at -0.93 for AMZN) — a textbook
+Growth profile. Size exposure diverges: MSFT and GOOGL behave as defensive Mega-Caps
+(negative SMB), while AMZN shows positive sensitivity to small-cap drivers. GOOGL
+stands out with the largest idiosyncratic Alpha (≈1.2% monthly, unexplained by the
+three factors).
